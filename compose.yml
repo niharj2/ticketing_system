@@ -1,0 +1,57 @@
+name: ticketing
+
+# CPU limits keep the load generator from starving the system under test.
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: tickets
+      POSTGRES_USER: tickets
+      POSTGRES_PASSWORD: tickets
+    volumes: ["./db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro"]
+    cpus: 3
+    healthcheck:
+      # Over TCP, because the server that runs the init scripts only has a Unix socket.
+      test: pg_isready -h 127.0.0.1 -U tickets
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:8-alpine
+    cpus: 1
+    healthcheck:
+      test: redis-cli ping
+      interval: 2s
+      retries: 30
+
+  app:
+    build: {context: ., target: runtime}
+    ports: ["127.0.0.1:8080:8080"]
+    environment: &app-env
+      DB_URL: postgresql://tickets:tickets@postgres/tickets
+      REDIS_HOST: redis
+    cpus: 4
+    init: true
+    sysctls:
+      net.core.somaxconn: 4096
+    ulimits:
+      nofile: 65536
+    depends_on: &app-deps
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+  test:
+    build:
+      context: .
+      target: test
+      args:
+        TSAN: ${TSAN:-OFF}
+    profiles: [test]
+    environment: *app-env
+    depends_on: *app-deps
+
+  k6:
+    image: grafana/k6:2.4.0
+    profiles: [bench]
+    cpus: 4
+    volumes: ["./bench:/bench:ro"]
