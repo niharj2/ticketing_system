@@ -20,6 +20,9 @@ public:
 
     long long create_event(const std::string& name, int capacity, const std::string& strategy);
 
+    /// Deletes an event and its bookings. Throws if anyone has started paying for a ticket.
+    void delete_event(long long event_id);
+
     /// Returns nullopt if the event does not exist.
     std::optional<BookingResult> book(long long event_id, const std::string& user_id);
 

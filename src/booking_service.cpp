@@ -19,6 +19,20 @@ long long BookingService::create_event(const std::string& name, int capacity,
     return id;
 }
 
+void BookingService::delete_event(long long event_id) {
+    auto* strategy = strategy_for(event_id);
+    if (!strategy) return;
+    {
+        auto conn = db_.acquire();
+        pqxx::work tx(*conn);
+        repository::delete_event(tx, event_id);
+        tx.commit();
+    }
+    strategy->on_event_deleted(event_id);
+    std::unique_lock lock(cache_mutex_);
+    cache_.erase(event_id);
+}
+
 std::optional<BookingResult> BookingService::book(long long event_id, const std::string& user_id) {
     auto* strategy = strategy_for(event_id);
     if (!strategy) return std::nullopt;

@@ -1,5 +1,7 @@
 # Flash-sale ticketing
 
+[![CI](https://github.com/niharj2/ticketing_system/actions/workflows/ci.yml/badge.svg)](https://github.com/niharj2/ticketing_system/actions/workflows/ci.yml)
+
 A C++23 booking service for selling a limited number of tickets to far more buyers than there
 are tickets. It compares four ways of not overselling, and builds a full checkout on one of them:
 a ticket is reserved while its buyer pays, and goes back on sale if they don't.
@@ -109,6 +111,20 @@ curl localhost:8080/checkouts/CHECKOUT_ID/pay -H 'Content-Type: application/json
 | 409 `SOLD_OUT`, `ALREADY_BOOKED` | No tickets left, or this user already has one |
 | 503 `CONTENDED` | Optimistic retries ran out; safe to retry |
 
+## Demo page
+
+[web/index.html](web/index.html) sends 500 simulated buyers after 20 tickets, once with `NAIVE` and once
+with `REDIS`, and replays both sales in slow motion. To run the page as it would be hosted:
+
+```sh
+cp deploy/.env.example deploy/.env            # then fill in POSTGRES_PASSWORD
+docker build --target runtime -t ticketing-local .
+IMAGE=ticketing-local docker compose --env-file deploy/.env -f compose.prod.yml up -d
+```
+
+Then open https://localhost and accept the warning about the local certificate. Only the page and
+`POST /demo` are reachable; the rest of the API has no login, so it stays private.
+
 ## Design notes
 
 - **Threads.** Drogon's event loops only parse HTTP. Blocking database work runs on 64 worker
@@ -125,4 +141,4 @@ curl localhost:8080/checkouts/CHECKOUT_ID/pay -H 'Content-Type: application/json
 - If Redis loses its data, `REDIS` events stop selling until the count is rebuilt, and nothing
   rebuilds it yet.
 - The pretend payment company forgets its charges when restarted.
-- Every ticket costs the same. There is no login, seat selection, waiting room or web page.
+- Every ticket costs the same. There is no login, seat selection, waiting room or page for buying a ticket.

@@ -1,0 +1,25 @@
+# Only the page and POST /demo are public. The rest of the API has no login, so it stays private.
+{$SITE_ADDRESS} {
+	encode gzip
+	header {
+		Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+
+	@demo {
+		method POST
+		path /demo
+	}
+	handle @demo {
+		request_body {
+			max_size 1KB
+		}
+		reverse_proxy app:8080
+	}
+	handle {
+		root * /srv
+		file_server
+	}
+}

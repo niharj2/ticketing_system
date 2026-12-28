@@ -22,6 +22,7 @@ public:
     explicit RedisInventory(sw::redis::Redis& redis) : redis_(redis) {}
 
     void create(long long event_id, int capacity);
+    void remove(long long event_id);
 
     /// Reserves a ticket, first putting expired reservations back on sale. A user who already
     /// has a reservation keeps it, with its original end time.

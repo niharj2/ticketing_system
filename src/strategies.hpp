@@ -24,6 +24,9 @@ public:
 
     /// Called before the transaction that creates the event commits.
     virtual void on_event_created(long long /*event_id*/, int /*capacity*/) {}
+
+    /// Called after the event is deleted.
+    virtual void on_event_deleted(long long /*event_id*/) {}
 };
 
 /// Deliberately broken baseline. It runs in a transaction, but at READ COMMITTED that does

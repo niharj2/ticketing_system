@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>500 buyers, 20 tickets</title>
+<meta name="description" content="Watch a ticket sale oversell, then watch the same sale done safely.">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f4ef; --card: #fff; --text: #1d2329; --muted: #59636e; --line: #d9d5cb;
+    --good: #1c6e5a; --bad: #b3261e; --button: #1d2329; --button-text: #fff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14181c; --card: #1d2329; --text: #eceae4; --muted: #a3adb8; --line: #38424c;
+      --good: #55b89c; --bad: #ff8a80; --button: #eceae4; --button-text: #14181c;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 1rem/1.55 system-ui, sans-serif; }
+  main { max-width: 60rem; margin: 0 auto; padding: 2.5rem 1rem 4rem; }
+  h1 { font-size: clamp(1.9rem, 6vw, 3rem); line-height: 1.1; margin: 0 0 .75rem; }
+  h2 { font-size: 1.3rem; margin: 2.75rem 0 .5rem; }
+  h3 { font-size: 1.05rem; margin: 0; }
+  p { max-width: 42rem; margin: 0 0 1rem; }
+  a { color: inherit; }
+  .muted { color: var(--muted); }
+  button {
+    font: inherit; font-weight: 600; padding: .75rem 1.5rem; border: 0; border-radius: .4rem;
+    background: var(--button); color: var(--button-text); cursor: pointer;
+  }
+  button:disabled { opacity: .55; cursor: default; }
+  :focus-visible { outline: 3px solid var(--good); outline-offset: 3px; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin: 1.5rem 0; }
+  .controls p { margin: 0; }
+  .sales { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 1rem; }
+  .sale { background: var(--card); border: 1px solid var(--line); border-radius: .5rem; padding: 1.1rem; min-height: 19rem; }
+  .count { font-size: 2.75rem; font-weight: 700; line-height: 1.2; font-variant-numeric: tabular-nums; }
+  .count small { font-size: 1rem; font-weight: 400; color: var(--muted); }
+  .over .count, .over .verdict { color: var(--bad); }
+  .safe .verdict { color: var(--good); }
+  .verdict { min-height: 1.55em; margin: 0 0 .75rem; font-weight: 600; }
+  .tickets { display: flex; flex-wrap: wrap; gap: 3px; }
+  .tickets i { width: 12px; height: 12px; border-radius: 2px; border: 1px solid var(--good); }
+  .tickets i.sold { background: var(--good); }
+  .tickets i.extra { background: var(--bad); border-color: var(--bad); border-radius: 50%; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: .5rem .75rem .5rem 0; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+</style>
+</head>
+<body>
+<main>
+  <h1>500 buyers, 20 tickets</h1>
+  <p>Everyone clicks “Buy” at the same moment. Run the sale twice, once with the obvious code and
+    once with code built for the rush, and see how many tickets each one sells.</p>
+
+  <div class="controls">
+    <button id="go">Start the rush</button>
+    <p id="status" class="muted" role="status"></p>
+  </div>
+
+  <div class="sales">
+    <section class="sale" id="naive">
+      <h3>Obvious way</h3>
+      <div class="count"><span>0</span> <small>sold of 20</small></div>
+      <p class="verdict"></p>
+      <div class="tickets" aria-hidden="true"></div>
+    </section>
+    <section class="sale" id="redis">
+      <h3>Safe way</h3>
+      <div class="count"><span>0</span> <small>sold of 20</small></div>
+      <p class="verdict"></p>
+      <div class="tickets" aria-hidden="true"></div>
+    </section>
+  </div>
+  <p class="muted" style="margin-top:.75rem">Each square is a real ticket. Each red circle is a ticket sold that
+    didn’t exist. The buyers are simulated inside the server, but the sales run live against its real databases.</p>
+
+  <h2>Why the obvious way fails</h2>
+  <p>It checks how many tickets are left, then sells one. When two buyers check at the same moment, both
+    see the same last ticket and both get it. The safe way does the check and the reservation as a single
+    step in Redis, so nobody can slip in between, and PostgreSQL checks again before recording the sale.</p>
+
+  <h2>10,000 buyers, 500 tickets</h2>
+  <p>The same test at full size, comparing four approaches. Median of 5 runs.</p>
+  <div class="scroll">
+    <table>
+      <thead><tr><th>Approach</th><th>Sold</th><th>Requests/s</th><th>99% answered within</th></tr></thead>
+      <tbody>
+        <tr><td>Obvious way</td><td>9,980</td><td>2,349</td><td>3,959 ms</td></tr>
+        <tr><td>Lock the row (pessimistic)</td><td>500</td><td>6,410</td><td>1,432 ms</td></tr>
+        <tr><td>Detect conflicts, retry (optimistic)</td><td>500</td><td>11,723</td><td>737 ms</td></tr>
+        <tr><td>Reserve in Redis</td><td>500</td><td>12,107</td><td>669 ms</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="muted" style="margin-top:.75rem">Measured on a 14-core laptop that also ran the simulated buyers, not on
+    this server.</p>
+
+  <p style="margin-top:2.5rem"><a href="https://github.com/niharj2/ticketing_system">Source code, tests and design
+    notes on GitHub</a>. Written in C++ with PostgreSQL and Redis.</p>
+</main>
+
+<script>
+  const REPLAY_MS = 5000;
+  const button = document.getElementById('go');
+  const status = document.getElementById('status');
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+  function show(id, sold, tickets) {
+    const panel = document.getElementById(id);
+    panel.querySelector('.count span').textContent = sold;
+    panel.classList.toggle('over', sold > tickets);
+    const grid = panel.querySelector('.tickets');
+    while (grid.children.length > Math.max(sold, tickets)) grid.lastChild.remove();
+    while (grid.children.length < Math.max(sold, tickets)) grid.append(document.createElement('i'));
+    [...grid.children].forEach((ticket, i) => {
+      ticket.className = i >= tickets ? 'extra' : i < sold ? 'sold' : '';
+    });
+  }
+
+  function verdict(id, text, safe) {
+    const panel = document.getElementById(id);
+    panel.classList.toggle('safe', safe);
+    panel.querySelector('.verdict').textContent = text;
+  }
+
+  async function runSale() {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const res = await fetch('/demo', { method: 'POST' });
+      if (res.ok) return res.json();
+      if (res.status !== 429) break;
+      status.textContent = 'Someone else is running a sale. Yours is next…';
+      await sleep(1000 + Math.random() * 1000);
+    }
+    throw new Error('unavailable');
+  }
+
+  // Replays the recorded sale times in slow motion, both sales at the same scale.
+  function replay(result) {
+    const { naive, redis, tickets } = result;
+    const longest = Math.max(naive.durationMs, redis.durationMs);
+    const slowdown = Math.max(1, Math.round(REPLAY_MS / longest));
+    status.textContent = `Replaying ${slowdown}× slower than it happened.`;
+    return new Promise(resolve => {
+      const start = performance.now();
+      const frame = now => {
+        const t = reducedMotion.matches ? longest : (now - start) / slowdown;
+        for (const [id, sale] of Object.entries({ naive, redis })) {
+          show(id, sale.soldAtMs.filter(at => at <= t).length, tickets);
+        }
+        if (t < longest) requestAnimationFrame(frame); else resolve();
+      };
+      requestAnimationFrame(frame);
+    });
+  }
+
+  function finish(id, sale, result) {
+    show(id, sale.sold, result.tickets);
+    const extra = sale.sold - result.tickets;
+    verdict(id, extra > 0 ? `${extra} people hold a ticket that doesn’t exist` : 'Sold out, with none oversold',
+            extra <= 0);
+  }
+
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    for (const id of ['naive', 'redis']) { show(id, 0, 20); verdict(id, '', false); }
+    status.textContent = 'Running…';
+    try {
+      const result = await runSale();
+      await replay(result);
+      finish('naive', result.naive, result);
+      finish('redis', result.redis, result);
+      status.textContent = `Finished. The real sales took ${Math.round(result.naive.durationMs)} ms and ` +
+        `${Math.round(result.redis.durationMs)} ms.`;
+    } catch {
+      status.textContent = 'The server didn’t answer. Please try again in a moment.';
+    }
+    button.textContent = 'Run it again';
+    button.disabled = false;
+  });
+
+  show('naive', 0, 20);
+  show('redis', 0, 20);
+</script>
+</body>
+</html>

@@ -60,6 +60,11 @@ void RedisInventory::create(long long event_id, int capacity) {
     redis_.set(keys(event_id)[0], std::to_string(capacity));
 }
 
+void RedisInventory::remove(long long event_id) {
+    const auto k = keys(event_id);
+    redis_.del(k.begin(), k.end());
+}
+
 RedisInventory::Reservation RedisInventory::reserve(long long event_id, const std::string& user_id,
                                                     std::chrono::milliseconds hold) {
     switch (const auto result = run(kReserve, event_id, user_id, hold)) {

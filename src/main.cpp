@@ -12,6 +12,7 @@
 
 #include "booking_service.hpp"
 #include "checkout.hpp"
+#include "demo.hpp"
 #include "http_payment_gateway.hpp"
 #include "worker_pool.hpp"
 
@@ -20,17 +21,15 @@ using Callback = std::function<void(const HttpResponsePtr&)>;
 
 namespace {
 
-constexpr std::size_t kDbConnections = 20;
-// More workers than connections, because optimistic retries sleep without holding one.
-constexpr std::size_t kWorkers = 64;
-// Payments get their own workers, so a slow payment company cannot hold up reservations.
-constexpr std::size_t kPaymentWorkers = 16;
 constexpr auto kCleanUpInterval = std::chrono::seconds(5);
 
 std::string env(const char* name, const char* fallback) {
     const char* value = std::getenv(name);
     return value ? value : fallback;
 }
+
+/// A whole number of at least 1.
+int env_int(const char* name, const char* fallback) { return std::max(1, std::stoi(env(name, fallback))); }
 
 HttpResponsePtr reply(HttpStatusCode code, const Json::Value& body) {
     auto res = HttpResponse::newHttpJsonResponse(body);
@@ -120,6 +119,16 @@ bool is_checkout_id(const std::string& text) {
     return true;
 }
 
+Json::Value to_json(const Demo::Sale& sale) {
+    Json::Value body;
+    body["sold"] = sale.sold;
+    body["failed"] = sale.failed;
+    body["durationMs"] = static_cast<double>(sale.duration.count()) / 1000;
+    body["soldAtMs"] = Json::arrayValue;
+    for (const auto at : sale.sold_at) body["soldAtMs"].append(static_cast<double>(at.count()) / 1000);
+    return body;
+}
+
 std::optional<long long> parse_id(const std::string& text) {
     long long id = 0;
     const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), id);
@@ -154,7 +163,14 @@ void run_async(WorkerPool& workers, Callback&& callback, Handler handler) {
 }  // namespace
 
 int main() {
-    ConnectionPool db(env("DB_URL", "postgresql://tickets:tickets@localhost/tickets"), kDbConnections,
+    const int db_connections = env_int("DB_CONNECTIONS", "20");
+    // More workers than connections, because optimistic retries sleep without holding one.
+    const int worker_count = env_int("WORKERS", "64");
+    // Payments get their own workers, so a slow payment company cannot hold up reservations.
+    const int payment_worker_count = env_int("PAYMENT_WORKERS", "16");
+    const std::chrono::seconds hold(env_int("HOLD_SECONDS", "300"));
+
+    ConnectionPool db(env("DB_URL", "postgresql://tickets:tickets@localhost/tickets"), db_connections,
                       std::chrono::seconds(30));
 
     sw::redis::ConnectionOptions redis_options;
@@ -162,16 +178,15 @@ int main() {
     redis_options.connect_timeout = std::chrono::seconds(5);
     redis_options.socket_timeout = std::chrono::seconds(5);
     sw::redis::ConnectionPoolOptions redis_pool;
-    redis_pool.size = kWorkers;
+    redis_pool.size = worker_count;
     sw::redis::Redis redis(redis_options, redis_pool);
-
-    const std::chrono::seconds hold(std::max(1, std::stoi(env("HOLD_SECONDS", "300"))));
 
     BookingService service(db, redis);
     HttpPaymentGateway payments(env("PAYMENTS_URL", "http://localhost:8081"));
     Checkout checkout(db, redis, service, payments, hold);
-    WorkerPool workers(kWorkers);
-    WorkerPool payment_workers(kPaymentWorkers);
+    Demo demo(service);
+    WorkerPool workers(worker_count);
+    WorkerPool payment_workers(payment_worker_count);
     std::jthread cleaner([&](std::stop_token stop) {
         std::mutex mutex;
         std::condition_variable_any wake;
@@ -257,6 +272,19 @@ int main() {
         run_async(payment_workers, std::move(callback), [&checkout, id, card] {
             const auto result = checkout.pay(id, *card);
             return result ? to_response(*result) : error(k404NotFound, "no such checkout");
+        });
+    }, {Post});
+
+    app().registerHandler("/demo", [&](const HttpRequestPtr&, Callback&& callback) {
+        run_async(workers, std::move(callback), [&demo] {
+            const auto result = demo.run();
+            if (!result) return error(k429TooManyRequests, "a demo is already running");
+            Json::Value body;
+            body["buyers"] = Demo::kBuyers;
+            body["tickets"] = Demo::kTickets;
+            body["naive"] = to_json(result->naive);
+            body["redis"] = to_json(result->redis);
+            return reply(k200OK, body);
         });
     }, {Post});
 

@@ -94,6 +94,8 @@ public:
         inventory_.create(event_id, capacity);
     }
 
+    void on_event_deleted(long long event_id) override { inventory_.remove(event_id); }
+
     BookingResult book(long long event_id, const std::string& user_id) override {
         // If anything below fails, the reservation simply runs out and the ticket is resold.
         switch (inventory_.reserve(event_id, user_id, std::chrono::minutes(1)).outcome) {

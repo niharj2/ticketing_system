@@ -19,6 +19,8 @@ void prepare(pqxx::connection& conn) {
     conn.prepare("create_event", R"(
         INSERT INTO events (name, strategy, capacity, available)
         VALUES ($1, $2, $3, $3) RETURNING id)");
+    conn.prepare("delete_bookings", "DELETE FROM bookings WHERE event_id = $1");
+    conn.prepare("delete_event", "DELETE FROM events WHERE id = $1");
     conn.prepare("find_strategy", "SELECT strategy FROM events WHERE id = $1");
     conn.prepare("read_stock", "SELECT available, version FROM events WHERE id = $1");
     conn.prepare("read_stock_for_update",
@@ -60,6 +62,11 @@ void prepare(pqxx::connection& conn) {
 long long create_event(pqxx::transaction_base& tx, const std::string& name, int capacity,
                        const std::string& strategy) {
     return run(tx, "create_event", name, strategy, capacity).one_field().as<long long>();
+}
+
+void delete_event(pqxx::transaction_base& tx, long long event_id) {
+    run(tx, "delete_bookings", event_id);
+    run(tx, "delete_event", event_id);
 }
 
 std::optional<std::string> find_strategy(pqxx::transaction_base& tx, long long event_id) {

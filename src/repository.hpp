@@ -27,6 +27,8 @@ void prepare(pqxx::connection& conn);
 
 long long create_event(pqxx::transaction_base& tx, const std::string& name, int capacity,
                        const std::string& strategy);
+/// Deletes an event and its bookings. Throws if the event has payments, which we never delete.
+void delete_event(pqxx::transaction_base& tx, long long event_id);
 std::optional<std::string> find_strategy(pqxx::transaction_base& tx, long long event_id);
 Stock read_stock(pqxx::transaction_base& tx, long long event_id);
 Stock read_stock_for_update(pqxx::transaction_base& tx, long long event_id);

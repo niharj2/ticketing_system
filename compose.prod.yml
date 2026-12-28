@@ -1,0 +1,79 @@
+# The public demo, sized for a machine with 1 GB of memory.
+# docker compose --env-file deploy/.env -f compose.prod.yml up -d
+name: ticketing-prod
+
+x-service: &service
+  restart: unless-stopped
+  logging:
+    options: {max-size: 10m, max-file: "3"}
+
+services:
+  postgres:
+    <<: *service
+    image: postgres:18-alpine
+    command: postgres -c shared_buffers=64MB -c max_connections=30
+    environment:
+      POSTGRES_DB: tickets
+      POSTGRES_USER: tickets
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?see deploy/.env.example}
+    volumes:
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+      - postgres:/var/lib/postgresql
+    mem_limit: 256m
+    healthcheck:
+      test: pg_isready -h 127.0.0.1 -U tickets
+      interval: 10s
+      retries: 30
+
+  redis:
+    <<: *service
+    image: redis:8-alpine
+    # noeviction: Redis must refuse writes when full, never quietly drop a ticket count.
+    command: redis-server --appendonly yes --maxmemory 48mb --maxmemory-policy noeviction
+    volumes: [redis:/data]
+    mem_limit: 96m
+    healthcheck:
+      test: redis-cli ping
+      interval: 10s
+      retries: 30
+
+  app:
+    <<: *service
+    image: &image ${IMAGE:-ghcr.io/niharj2/ticketing_system:latest}
+    init: true
+    environment:
+      DB_URL: postgresql://tickets:${POSTGRES_PASSWORD}@postgres/tickets
+      REDIS_HOST: redis
+      PAYMENTS_URL: http://payments:8081
+      DB_CONNECTIONS: 10
+      WORKERS: 16
+      PAYMENT_WORKERS: 8
+      MALLOC_ARENA_MAX: 2  # glibc otherwise keeps a separate pool of memory for many threads
+    mem_limit: 128m
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+  payments:
+    <<: *service
+    image: *image
+    command: fake_payments
+    init: true
+    mem_limit: 64m
+
+  caddy:
+    <<: *service
+    image: caddy:2-alpine
+    ports: ["80:80", "443:443"]
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?see deploy/.env.example}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./web:/srv:ro
+      - caddy:/data
+    mem_limit: 96m
+
+volumes:
+  postgres:
+  redis:
+  caddy:
