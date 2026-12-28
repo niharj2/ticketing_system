@@ -29,6 +29,27 @@ void prepare(pqxx::connection& conn) {
         WHERE id = $1 AND version = $3)");
     conn.prepare("insert_booking",
                  "INSERT INTO bookings (event_id, user_id) VALUES ($1, $2) RETURNING id");
+    conn.prepare("take_ticket",
+                 "UPDATE events SET available = available - 1 WHERE id = $1 AND available > 0");
+    conn.prepare("open_payment", R"(
+        INSERT INTO payments (event_id, user_id) VALUES ($1, $2)
+        ON CONFLICT (event_id, user_id) WHERE status = 'PENDING'
+        DO UPDATE SET updated_at = now()
+        RETURNING id)");
+    conn.prepare("find_payment", R"(
+        SELECT p.event_id, p.user_id, p.status, coalesce(b.id::text, '')
+        FROM payments p LEFT JOIN bookings b
+          ON p.status = 'PAID' AND b.event_id = p.event_id AND b.user_id = p.user_id
+        WHERE p.id = $1)");
+    conn.prepare("touch_pending",
+                 "UPDATE payments SET updated_at = now() WHERE id = $1 AND status = 'PENDING'");
+    conn.prepare("move_payment", R"(
+        UPDATE payments SET status = $3, updated_at = now() WHERE id = $1 AND status = $2)");
+    conn.prepare("cancel_stale_payments", R"(
+        UPDATE payments SET status = 'CANCELLING', updated_at = now()
+        WHERE status = 'PENDING' AND updated_at < now() - $1::bigint * interval '1 millisecond')");
+    conn.prepare("list_cancelling",
+                 "SELECT id FROM payments WHERE status = 'CANCELLING' ORDER BY updated_at LIMIT 100");
     conn.prepare("report", R"(
         SELECT e.id, e.name, e.strategy, e.capacity, count(b.id),
                greatest(count(b.id) - e.capacity, 0)
@@ -66,6 +87,48 @@ bool compare_and_set_available(pqxx::transaction_base& tx, long long event_id, i
 
 std::string insert_booking(pqxx::transaction_base& tx, long long event_id, const std::string& user_id) {
     return run(tx, "insert_booking", event_id, user_id).one_field().as<std::string>();
+}
+
+bool take_ticket(pqxx::transaction_base& tx, long long event_id) {
+    return run(tx, "take_ticket", event_id).affected_rows() == 1;
+}
+
+std::string open_payment(pqxx::transaction_base& tx, long long event_id, const std::string& user_id) {
+    return run(tx, "open_payment", event_id, user_id).one_field().as<std::string>();
+}
+
+std::optional<Payment> find_payment(pqxx::transaction_base& tx, const std::string& payment_id) {
+    const auto result = run(tx, "find_payment", payment_id);
+    if (result.empty()) return std::nullopt;
+    const auto [event_id, user_id, status, booking_id] =
+        result.one_row().as<long long, std::string, std::string, std::string>();
+    return Payment{event_id, user_id, status, booking_id};
+}
+
+bool touch_pending(pqxx::transaction_base& tx, const std::string& payment_id) {
+    return run(tx, "touch_pending", payment_id).affected_rows() == 1;
+}
+
+bool pending_to_paid(pqxx::transaction_base& tx, const std::string& payment_id) {
+    return run(tx, "move_payment", payment_id, "PENDING", "PAID").affected_rows() == 1;
+}
+
+bool pending_to_cancelling(pqxx::transaction_base& tx, const std::string& payment_id) {
+    return run(tx, "move_payment", payment_id, "PENDING", "CANCELLING").affected_rows() == 1;
+}
+
+void cancelling_to_cancelled(pqxx::transaction_base& tx, const std::string& payment_id) {
+    run(tx, "move_payment", payment_id, "CANCELLING", "CANCELLED");
+}
+
+void cancel_stale_payments(pqxx::transaction_base& tx, std::chrono::milliseconds age) {
+    run(tx, "cancel_stale_payments", static_cast<long long>(age.count()));
+}
+
+std::vector<std::string> list_cancelling(pqxx::transaction_base& tx) {
+    std::vector<std::string> ids;
+    for (const auto& row : run(tx, "list_cancelling")) ids.push_back(row[0].as<std::string>());
+    return ids;
 }
 
 std::optional<EventReport> report(pqxx::transaction_base& tx, long long event_id) {

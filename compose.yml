@@ -30,6 +30,8 @@ services:
     environment: &app-env
       DB_URL: postgresql://tickets:tickets@postgres/tickets
       REDIS_HOST: redis
+      PAYMENTS_URL: http://payments:8081
+      HOLD_SECONDS: ${HOLD_SECONDS:-300}
     cpus: 4
     init: true
     sysctls:
@@ -39,6 +41,13 @@ services:
     depends_on: &app-deps
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
+
+  # Pretend payment company. GET localhost:8081/charges lists who was charged or refunded.
+  payments:
+    build: {context: ., target: runtime}
+    command: fake_payments
+    init: true
+    ports: ["127.0.0.1:8081:8081"]
 
   test:
     build:

@@ -29,6 +29,12 @@ std::optional<BookingResult> BookingService::book(long long event_id, const std:
     }
 }
 
+std::optional<bool> BookingService::supports_checkout(long long event_id) {
+    auto* strategy = strategy_for(event_id);
+    if (!strategy) return std::nullopt;
+    return strategy == strategies_.at("REDIS").get();
+}
+
 std::optional<repository::EventReport> BookingService::report(long long event_id) {
     auto conn = db_.acquire();
     pqxx::nontransaction tx(*conn);

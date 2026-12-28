@@ -1,11 +1,11 @@
 #include "strategies.hpp"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <random>
 #include <thread>
 
+#include "redis_inventory.hpp"
 #include "repository.hpp"
 
 namespace {
@@ -88,62 +88,39 @@ private:
 
 class RedisBacked : public BookingStrategy {
 public:
-    RedisBacked(ConnectionPool& db, sw::redis::Redis& redis) : db_(db), redis_(redis) {}
+    RedisBacked(ConnectionPool& db, sw::redis::Redis& redis) : db_(db), inventory_(redis) {}
 
     void on_event_created(long long event_id, int capacity) override {
-        redis_.set(keys(event_id)[0], std::to_string(capacity));
+        inventory_.create(event_id, capacity);
     }
 
     BookingResult book(long long event_id, const std::string& user_id) override {
-        switch (run(kClaim, event_id, user_id)) {
-            case 1: break;
-            case 0: return {Status::SoldOut};
-            case -1: return {Status::AlreadyBooked};
-            // Fail closed: a missing counter means Redis lost state, not that we sold out.
-            default: throw std::runtime_error("no Redis inventory for event " + std::to_string(event_id));
+        // If anything below fails, the reservation simply runs out and the ticket is resold.
+        switch (inventory_.reserve(event_id, user_id, std::chrono::minutes(1)).outcome) {
+            case RedisInventory::Outcome::SoldOut: return {Status::SoldOut};
+            case RedisInventory::Outcome::AlreadyBought: return {Status::AlreadyBooked};
+            default: break;
         }
-        // Only the two failures below prove that no row was written. After any other error
-        // the insert may have committed, so giving the ticket back could oversell.
         try {
             auto conn = db_.acquire();
-            pqxx::nontransaction tx(*conn);
-            return {Status::Booked, repository::insert_booking(tx, event_id, user_id)};
-        } catch (const NoConnection&) {
-            run(kRelease, event_id, user_id);
-            throw;
+            pqxx::work tx(*conn);
+            if (!repository::take_ticket(tx, event_id)) {
+                inventory_.mark_sold_out(event_id, user_id);
+                return {Status::SoldOut};
+            }
+            auto id = repository::insert_booking(tx, event_id, user_id);
+            tx.commit();
+            inventory_.mark_bought(event_id, user_id);
+            return {Status::Booked, std::move(id)};
         } catch (const pqxx::unique_violation&) {
-            run(kRelease, event_id, user_id);
+            inventory_.mark_bought(event_id, user_id);
             throw;
         }
     }
 
 private:
-    static constexpr auto kClaim = R"(
-        local available = redis.call('GET', KEYS[1])
-        if not available then return -2 end
-        if redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then return -1 end
-        if tonumber(available) <= 0 then return 0 end
-        redis.call('DECR', KEYS[1])
-        redis.call('SADD', KEYS[2], ARGV[1])
-        return 1)";
-
-    static constexpr auto kRelease = R"(
-        if redis.call('SREM', KEYS[2], ARGV[1]) == 1 then redis.call('INCR', KEYS[1]) end
-        return 0)";
-
-    long long run(const char* script, long long event_id, const std::string& user_id) {
-        const auto k = keys(event_id);
-        return redis_.eval<long long>(script, k.begin(), k.end(), &user_id, &user_id + 1);
-    }
-
-    /// The {id} hash tag keeps both keys in one Redis Cluster slot, as the scripts require.
-    static std::array<std::string, 2> keys(long long event_id) {
-        const auto prefix = "event:{" + std::to_string(event_id) + "}:";
-        return {prefix + "available", prefix + "buyers"};
-    }
-
     ConnectionPool& db_;
-    sw::redis::Redis& redis_;
+    RedisInventory inventory_;
 };
 
 }  // namespace

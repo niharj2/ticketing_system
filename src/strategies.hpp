@@ -36,9 +36,6 @@ std::unique_ptr<BookingStrategy> make_pessimistic(ConnectionPool& db);
 /// Reads without locking, then writes only if the version is unchanged; retries on conflict.
 std::unique_ptr<BookingStrategy> make_optimistic(ConnectionPool& db, int max_attempts);
 
-/// Claims a ticket with an atomic Lua script, then records it in Postgres. Requests that
-/// lose never touch Postgres.
-///
-/// The two writes are not atomic. A crash between them strands a ticket (undersell) but
-/// cannot oversell; reclaiming stranded tickets needs expiring holds.
+/// Reserves a ticket in Redis, then sells it in Postgres straight away, with no payment.
+/// Requests that lose never touch Postgres.
 std::unique_ptr<BookingStrategy> make_redis(ConnectionPool& db, sw::redis::Redis& redis);

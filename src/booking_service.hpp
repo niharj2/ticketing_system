@@ -23,6 +23,10 @@ public:
     /// Returns nullopt if the event does not exist.
     std::optional<BookingResult> book(long long event_id, const std::string& user_id);
 
+    /// Whether tickets for this event can be reserved and paid for (REDIS events only).
+    /// Returns nullopt if the event does not exist.
+    std::optional<bool> supports_checkout(long long event_id);
+
     std::optional<repository::EventReport> report(long long event_id);
 
 private:

@@ -1,8 +1,10 @@
 #pragma once
 
+#include <chrono>
 #include <optional>
 #include <pqxx/pqxx>
 #include <string>
+#include <vector>
 
 /// All SQL lives here. Callers own the transaction.
 namespace repository {
@@ -34,8 +36,34 @@ void set_available(pqxx::transaction_base& tx, long long event_id, int available
 bool compare_and_set_available(pqxx::transaction_base& tx, long long event_id, int available,
                                long long expected_version);
 
+/// Lowers the unsold count by one, or returns false if every ticket is sold. This is the final
+/// check for REDIS events: it holds even if the count in Redis is wrong.
+bool take_ticket(pqxx::transaction_base& tx, long long event_id);
+
 /// Returns the booking id. Throws pqxx::unique_violation if the user already has a ticket.
 std::string insert_booking(pqxx::transaction_base& tx, long long event_id, const std::string& user_id);
+
+/// Returns the user's unfinished payment for this event, creating it if there is none.
+std::string open_payment(pqxx::transaction_base& tx, long long event_id, const std::string& user_id);
+
+struct Payment {
+    long long event_id;
+    std::string user_id;
+    std::string status;
+    std::string booking_id;  // set only when PAID
+};
+std::optional<Payment> find_payment(pqxx::transaction_base& tx, const std::string& payment_id);
+
+/// The next three return false if the payment was not in the status they start from.
+bool touch_pending(pqxx::transaction_base& tx, const std::string& payment_id);
+bool pending_to_paid(pqxx::transaction_base& tx, const std::string& payment_id);
+bool pending_to_cancelling(pqxx::transaction_base& tx, const std::string& payment_id);
+
+void cancelling_to_cancelled(pqxx::transaction_base& tx, const std::string& payment_id);
+
+/// Moves every payment that has been PENDING and untouched for longer than `age` to CANCELLING.
+void cancel_stale_payments(pqxx::transaction_base& tx, std::chrono::milliseconds age);
+std::vector<std::string> list_cancelling(pqxx::transaction_base& tx);
 
 std::optional<EventReport> report(pqxx::transaction_base& tx, long long event_id);
 

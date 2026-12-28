@@ -30,7 +30,8 @@ find_package(Threads REQUIRED)
 
 # Everything except HTTP, so tests can link it without Drogon.
 add_library(booking STATIC
-  src/connection_pool.cpp src/repository.cpp src/strategies.cpp src/booking_service.cpp)
+  src/connection_pool.cpp src/repository.cpp src/redis_inventory.cpp
+  src/strategies.cpp src/booking_service.cpp src/checkout.cpp)
 target_include_directories(booking PUBLIC src)
 target_link_libraries(booking PUBLIC
   ${PQXX_STATIC} PkgConfig::PQ
@@ -39,10 +40,14 @@ target_link_libraries(booking PUBLIC
 target_compile_options(booking PRIVATE -Wall -Wextra)
 
 find_package(Drogon REQUIRED)
-add_executable(server src/main.cpp)
+add_executable(server src/main.cpp src/http_payment_gateway.cpp)
 target_link_libraries(server PRIVATE booking Drogon::Drogon)
 target_compile_options(server PRIVATE -Wall -Wextra)
 
+add_executable(fake_payments src/fake_payments.cpp)
+target_link_libraries(fake_payments PRIVATE Drogon::Drogon)
+target_compile_options(fake_payments PRIVATE -Wall -Wextra)
+
 find_package(Catch2 3 REQUIRED)
-add_executable(booking_test tests/booking_test.cpp)
+add_executable(booking_test tests/booking_test.cpp tests/checkout_test.cpp)
 target_link_libraries(booking_test PRIVATE booking Catch2::Catch2WithMain)

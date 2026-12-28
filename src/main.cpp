@@ -1,11 +1,18 @@
 #include <drogon/drogon.h>
 
+#include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 
 #include "booking_service.hpp"
+#include "checkout.hpp"
+#include "http_payment_gateway.hpp"
 #include "worker_pool.hpp"
 
 using namespace drogon;
@@ -16,6 +23,9 @@ namespace {
 constexpr std::size_t kDbConnections = 20;
 // More workers than connections, because optimistic retries sleep without holding one.
 constexpr std::size_t kWorkers = 64;
+// Payments get their own workers, so a slow payment company cannot hold up reservations.
+constexpr std::size_t kPaymentWorkers = 16;
+constexpr auto kCleanUpInterval = std::chrono::seconds(5);
 
 std::string env(const char* name, const char* fallback) {
     const char* value = std::getenv(name);
@@ -52,6 +62,62 @@ HttpResponsePtr to_response(const BookingResult& result) {
             return reply(k503ServiceUnavailable, body);
     }
     std::unreachable();
+}
+
+HttpResponsePtr to_response(const StartResult& result) {
+    Json::Value body;
+    switch (result.status) {
+        case StartResult::Status::Reserved:
+            body["status"] = "RESERVED";
+            body["checkoutId"] = result.checkout_id;
+            body["expiresInSeconds"] = Json::Int64(result.remaining.count() / 1000);
+            return reply(k201Created, body);
+        case StartResult::Status::SoldOut:
+            body["status"] = "SOLD_OUT";
+            return reply(k409Conflict, body);
+        case StartResult::Status::AlreadyBooked:
+            body["status"] = "ALREADY_BOOKED";
+            return reply(k409Conflict, body);
+        case StartResult::Status::Unsupported:
+            return error(k400BadRequest, "only REDIS events support checkout");
+    }
+    std::unreachable();
+}
+
+HttpResponsePtr to_response(const PayResult& result) {
+    Json::Value body;
+    switch (result.status) {
+        case PayResult::Status::Booked:
+            body["status"] = "BOOKED";
+            body["bookingId"] = result.booking_id;
+            return reply(k201Created, body);
+        case PayResult::Status::Declined:
+            body["status"] = "DECLINED";
+            return reply(k402PaymentRequired, body);
+        case PayResult::Status::Expired:
+            body["status"] = "EXPIRED";
+            return reply(k410Gone, body);
+        case PayResult::Status::PaymentUnknown:
+            body["status"] = "PAYMENT_UNKNOWN";
+            return reply(k503ServiceUnavailable, body);
+        case PayResult::Status::SoldOut:
+            body["status"] = "SOLD_OUT";
+            return reply(k409Conflict, body);
+        case PayResult::Status::AlreadyBooked:
+            body["status"] = "ALREADY_BOOKED";
+            return reply(k409Conflict, body);
+    }
+    std::unreachable();
+}
+
+/// Checkout ids look like 123e4567-e89b-12d3-a456-426614174000.
+bool is_checkout_id(const std::string& text) {
+    if (text.size() != 36) return false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? text[i] != '-' : !std::isxdigit(static_cast<unsigned char>(text[i]))) return false;
+    }
+    return true;
 }
 
 std::optional<long long> parse_id(const std::string& text) {
@@ -99,8 +165,25 @@ int main() {
     redis_pool.size = kWorkers;
     sw::redis::Redis redis(redis_options, redis_pool);
 
+    const std::chrono::seconds hold(std::max(1, std::stoi(env("HOLD_SECONDS", "300"))));
+
     BookingService service(db, redis);
+    HttpPaymentGateway payments(env("PAYMENTS_URL", "http://localhost:8081"));
+    Checkout checkout(db, redis, service, payments, hold);
     WorkerPool workers(kWorkers);
+    WorkerPool payment_workers(kPaymentWorkers);
+    std::jthread cleaner([&](std::stop_token stop) {
+        std::mutex mutex;
+        std::condition_variable_any wake;
+        std::unique_lock lock(mutex);
+        while (!wake.wait_for(lock, stop, kCleanUpInterval, [&] { return stop.stop_requested(); })) {
+            try {
+                checkout.clean_up(hold + std::chrono::minutes(2));
+            } catch (const std::exception& e) {
+                LOG_ERROR << "clean-up failed, will retry: " << e.what();
+            }
+        }
+    });
 
     app().registerHandler("/health", [](const HttpRequestPtr&, Callback&& callback) {
         Json::Value body;
@@ -151,6 +234,29 @@ int main() {
         run_async(workers, std::move(callback), [&service, id, user] {
             const auto result = service.book(*id, *user);
             return result ? to_response(*result) : error(k404NotFound, "no such event");
+        });
+    }, {Post});
+
+    app().registerHandler("/events/{1}/checkouts", [&](const HttpRequestPtr& req, Callback&& callback,
+                                                       const std::string& event) {
+        const auto id = parse_id(event);
+        if (!id) return callback(error(k404NotFound, "no such event"));
+        const auto user = string_field(req, "userId");
+        if (!user) return callback(error(k400BadRequest, "need userId"));
+        run_async(workers, std::move(callback), [&checkout, id, user] {
+            const auto result = checkout.start(*id, *user);
+            return result ? to_response(*result) : error(k404NotFound, "no such event");
+        });
+    }, {Post});
+
+    app().registerHandler("/checkouts/{1}/pay", [&](const HttpRequestPtr& req, Callback&& callback,
+                                                    const std::string& id) {
+        if (!is_checkout_id(id)) return callback(error(k404NotFound, "no such checkout"));
+        const auto card = string_field(req, "card");
+        if (!card) return callback(error(k400BadRequest, "need card"));
+        run_async(payment_workers, std::move(callback), [&checkout, id, card] {
+            const auto result = checkout.pay(id, *card);
+            return result ? to_response(*result) : error(k404NotFound, "no such checkout");
         });
     }, {Post});
 
