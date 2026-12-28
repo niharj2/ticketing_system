@@ -38,13 +38,14 @@ std::optional<StartResult> Checkout::start(long long event_id, const std::string
 std::optional<PayResult> Checkout::pay(const std::string& checkout_id, const std::string& card) {
     const auto payment = find(checkout_id);
     if (!payment) return std::nullopt;
+    bool pending = false;
     {
         auto conn = db_.acquire();
         pqxx::work tx(*conn);
-        const bool pending = repository::touch_pending(tx, checkout_id);
+        pending = repository::touch_pending(tx, checkout_id);
         tx.commit();
-        if (!pending) return result_of_finished(checkout_id);
     }
+    if (!pending) return result_of_finished(checkout_id);
 
     // 1. Make sure the ticket stays reserved until we are done.
     switch (inventory_.extend(payment->event_id, payment->user_id, kPayingTime)) {
@@ -132,14 +133,14 @@ void Checkout::clean_up(std::chrono::milliseconds age) {
 
 /// Does nothing if the checkout was already paid. Otherwise nobody can pay it from here on.
 void Checkout::cancel(const std::string& checkout_id) {
+    bool cancelling = false;
     {
         auto conn = db_.acquire();
         pqxx::work tx(*conn);
-        const bool cancelling = repository::pending_to_cancelling(tx, checkout_id);
+        cancelling = repository::pending_to_cancelling(tx, checkout_id);
         tx.commit();
-        if (!cancelling) return;
     }
-    finish_cancelling(checkout_id);
+    if (cancelling) finish_cancelling(checkout_id);
 }
 
 /// If the payment company does not confirm, the checkout stays CANCELLING and clean_up retries.

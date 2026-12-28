@@ -36,6 +36,8 @@ public:
     ConnectionPool(std::string url, std::size_t size, std::chrono::milliseconds timeout);
 
     /// Blocks until a connection is free. Throws NoConnection on timeout or connect failure.
+    /// Never call this while holding a Lease: if every holder waits for a second connection,
+    /// none of them can continue.
     Lease acquire();
 
 private:

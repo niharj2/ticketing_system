@@ -1,27 +1,29 @@
 # Flash-sale ticketing
 
-A C++23 booking service that compares four ways of selling a limited number of tickets
-to far more buyers than there are tickets.
+A C++23 booking service for selling a limited number of tickets to far more buyers than there
+are tickets. It compares four ways of not overselling, and builds a full checkout on one of them:
+a ticket is reserved while its buyer pays, and goes back on sale if they don't.
 
 | Strategy | How it claims a ticket |
 |---|---|
 | `NAIVE` | Read the count, then write it back. Broken on purpose. |
 | `PESSIMISTIC` | `SELECT ... FOR UPDATE` on the event row |
 | `OPTIMISTIC` | Version check on write, up to 10 attempts with jittered backoff |
-| `REDIS` | Atomic Lua script in Redis, then an insert into Postgres |
+| `REDIS` | Atomic Lua script reserves a ticket in Redis, then Postgres records the sale |
 
 Built with Drogon (HTTP), libpqxx (Postgres), redis-plus-plus (Redis) and k6 (load).
 
 ## Results
 
-10,000 users each send one request at the same moment for 500 tickets. Median of 5 runs:
+10,000 users each send one request at the same moment for 500 tickets. Median of 5 runs,
+without payment:
 
 | Strategy | Booked | Oversold | Refused while contended | Requests/s | p50 | p99 |
 |---|---|---|---|---|---|---|
-| `NAIVE` | 9,979 | **9,479** | 0 | 2,322 | 2,246 ms | 4,051 ms |
-| `PESSIMISTIC` | 500 | 0 | 0 | 6,317 | 877 ms | 1,338 ms |
-| `OPTIMISTIC` | 500 | 0 | 25 | 11,962 | 555 ms | 731 ms |
-| `REDIS` | 500 | 0 | 0 | 16,000 | 408 ms | 526 ms |
+| `NAIVE` | 9,980 | **9,480** | 0 | 2,349 | 2,221 ms | 3,959 ms |
+| `PESSIMISTIC` | 500 | 0 | 0 | 6,410 | 969 ms | 1,432 ms |
+| `OPTIMISTIC` | 500 | 0 | 15 | 11,723 | 637 ms | 737 ms |
+| `REDIS` | 500 | 0 | 0 | 12,107 | 603 ms | 669 ms |
 
 Booked and oversold are counted from the `bookings` table, not from HTTP responses.
 
@@ -33,18 +35,53 @@ How to read this:
   out". `PESSIMISTIC` takes the row lock even for that; `OPTIMISTIC` does a plain read; `REDIS`
   skips Postgres. A sale with more tickets per buyer could rank them differently.
 - `OPTIMISTIC` gives up on some buyers after 10 conflicts, possibly while tickets remain.
+- `OPTIMISTIC` and `REDIS` are too close to call: single runs overlap (9,434 to 12,626 and 9,285 to
+  13,021 requests/s). `REDIS` never turns buyers away because of conflicts, and it can hold a ticket
+  while someone pays.
+- An earlier `REDIS` version, without expiring reservations or the final Postgres check, had a median
+  of 16,000 requests/s. The drop may be the cost of those guarantees, but run-to-run noise is large.
 - Everything, including the load generator, ran on one 14-core laptop in Docker with CPU limits
   (app 4, Postgres 3, Redis 1, k6 4). Compare the rows with each other; the absolute numbers do
-  not predict production. Individual runs vary: one `REDIS` run had a p99 of 1,297 ms.
+  not predict production.
 
 All runs are in [bench/results.csv](bench/results.csv).
+
+## Checkout
+
+Works on `REDIS` events. No real money: the payment company is a small program in this repo,
+[src/fake_payments.cpp](src/fake_payments.cpp).
+
+1. `POST /events/{id}/checkouts` reserves a ticket for 5 minutes and returns a `checkoutId`.
+2. `POST /checkouts/{checkoutId}/pay` charges the card and sells the ticket.
+
+| Pay response | Meaning |
+|---|---|
+| 201 `BOOKED` | Paid, and the ticket is theirs |
+| 402 `DECLINED` | Still reserved; try another card |
+| 410 `EXPIRED` | The reservation ran out; any charge is refunded |
+| 409 `SOLD_OUT`, `ALREADY_BOOKED` | Not sold; any charge is refunded |
+| 503 `PAYMENT_UNKNOWN` | The payment company didn't answer; still reserved, safe to retry |
+
+What it guarantees, and how:
+
+- **Never oversells.** Redis decides who may try to buy, but the sale only goes through if Postgres
+  still has an unsold ticket. This holds even if the count in Redis is wrong.
+- **Never charges twice.** Every attempt sends the same `checkoutId`, which the payment company
+  charges at most once.
+- **Never keeps money without giving a ticket.** Each checkout is recorded before any charge. It ends
+  either `PAID`, saved together with the booking, or `CANCELLED` and refunded. A clean-up loop finishes
+  any that were left halfway, once they are 2 minutes past the reservation time.
+- **Abandoned tickets are resold.** Each new reservation first puts expired ones back on sale.
+
+Try the failures by paying with the card `declined`, `slow` (answers after 10 seconds) or `lost`
+(charges, then never answers). `curl localhost:8081/charges` shows who was charged or refunded.
 
 ## Run it
 
 Only Docker is required, plus Python 3 for the benchmark.
 
 ```sh
-docker compose up -d --build app              # API on localhost:8080
+docker compose up -d --build app payments     # API on localhost:8080
 docker compose run --rm --build test          # integration tests
 TSAN=ON docker compose run --rm --build test  # same tests under ThreadSanitizer
 python3 bench/run.py                          # full benchmark
@@ -57,7 +94,14 @@ curl localhost:8080/events -H 'Content-Type: application/json' \
 curl localhost:8080/events/1/bookings -H 'Content-Type: application/json' \
   -d '{"userId": "alice"}'
 curl localhost:8080/events/1                                           # booked and oversold counts
+curl localhost:8080/events/1/checkouts -H 'Content-Type: application/json' \
+  -d '{"userId": "bob"}'                                               # {"checkoutId":"..."}
+curl localhost:8080/checkouts/CHECKOUT_ID/pay -H 'Content-Type: application/json' \
+  -d '{"card": "ok"}'
 ```
+
+`/bookings` sells a ticket at once with no payment, and exists to compare the strategies. Set
+`HOLD_SECONDS=20` when starting to see reservations expire quickly.
 
 | Booking response | Meaning |
 |---|---|
@@ -68,16 +112,17 @@ curl localhost:8080/events/1                                           # booked 
 ## Design notes
 
 - **Threads.** Drogon's event loops only parse HTTP. Blocking database work runs on 64 worker
-  threads that share 20 Postgres connections.
+  threads that share 20 Postgres connections. Payments have their own 16 threads, so a slow payment
+  company cannot hold up reservations.
 - **One strategy per event.** `REDIS` events keep their live count in Redis and the others keep it
   in Postgres. Mixing them on one event would let the two counts drift apart.
 - **One ticket per user** is enforced by a unique constraint, so a client can safely retry.
-- **Redis failures undersell rather than oversell.** A claimed ticket is returned only if the
-  Postgres insert definitely did not happen. If the outcome is unknown, the ticket stays claimed.
+- **The payment company is called with no database connection held**, so waiting for it cannot use
+  up the pool.
 
 ## Limitations
 
-- A crash between the Redis claim and the Postgres insert strands that ticket.
-- If Redis loses its data, bookings for `REDIS` events fail until the count is rebuilt, and nothing
-  rebuilds it yet. Redis restoring an old snapshot could oversell.
-- There is no authentication, payment, seat selection or waiting room.
+- If Redis loses its data, `REDIS` events stop selling until the count is rebuilt, and nothing
+  rebuilds it yet.
+- The pretend payment company forgets its charges when restarted.
+- Every ticket costs the same. There is no login, seat selection, waiting room or web page.

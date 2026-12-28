@@ -208,7 +208,8 @@ TEST_CASE_METHOD(CheckoutFixture, "paying as the reservation runs out never sell
                 alice = quick.pay(id, "ok").value().status;
             });
             std::jthread b([&] {
-                for (int i = 0; i < 200; ++i) {
+                const auto deadline = std::chrono::steady_clock::now() + 5s;
+                while (std::chrono::steady_clock::now() < deadline) {
                     const auto result = checkout.start(event, "bob").value();
                     if (result.status == Start::Reserved) {
                         bob = checkout.pay(result.checkout_id, "ok").value().status;
